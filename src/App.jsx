@@ -2047,37 +2047,6 @@ export default function App() {
         return;
       }
 
-      try {
-        let legacyId = cleanId;
-        const legacyMatches = findLocalVaultIds(cleanId);
-        const legacyIdResolved = legacyMatches.length === 1 ? legacyMatches[0] : null;
-        if (legacyIdResolved) legacyId = legacyIdResolved;
-        const legacyEncrypted = legacyIdResolved ? JSON.parse(localStorage.getItem(`passguard_vault_${legacyId}`) || 'null') : null;
-        let legacyMeta = {};
-        try { legacyMeta = JSON.parse(localStorage.getItem(`passguard_meta_${legacyId}`) || '{}'); } catch (e) { }
-        const legacyDecrypted = legacyEncrypted ? await decryptData(legacyEncrypted, masterPassword) : null;
-        if (legacyDecrypted) {
-          const { data: migrated, error: migrateError } = await supabase.rpc('register_vault_secure', {
-            p_identifier: legacyId, p_master_password: masterPassword, p_email: legacyMeta.email || '', p_phone: legacyMeta.phone || '', p_encrypted_data: legacyEncrypted
-          });
-          if (!migrateError) {
-            const migratedRow = Array.isArray(migrated) ? migrated[0] : migrated;
-            if (migratedRow?.id) {
-              const { data: migratedSession, error: sessionError } = await openCloudVaultSession(legacyId, masterPassword);
-              if (!sessionError) {
-                const migratedResult = await finishCloudVaultLogin(migratedSession, legacyId, masterPassword);
-                if (migratedResult) {
-                  triggerNotice(lang === 'ar' ? 'تمت مزامنة خزنتك القديمة إلى الخادم بنجاح.' : 'Your legacy vault was successfully migrated to the cloud.');
-                  return;
-                }
-              }
-            }
-          }
-        }
-      } catch (migrationError) {
-        console.error('Legacy vault migration failed:', migrationError);
-      }
-
       await triggerFailedAttempt();
       return;
     }
@@ -4007,7 +3976,7 @@ export default function App() {
                             <button onClick={() => openAdminManageUser(u)} className={`px-3.5 py-2 border text-xs rounded-xl cursor-pointer flex items-center gap-1.5 font-bold transition-colors ${isDark ? 'bg-amber-500/10 hover:bg-amber-500/20 border-amber-500/30 text-amber-500' : 'bg-amber-50 hover:bg-amber-100 border-amber-200 text-amber-600'}`}>
                               <Edit3 className="w-3.5 h-3.5" /> <span>{t.manageUserBtn}</span>
                             </button>
-                            <button onClick={() => { askConfirm(t.deleteAccountConfirm, async () => { const { error } = await supabase.from('vaults').delete().eq('id', String(u.id)); if (error) triggerNotice(error.message); else { localStorage.removeItem(`passguard_devices_${u.username}`); localStorage.removeItem(`passguard_vault_${u.username}`); localStorage.removeItem(`passguard_meta_${u.username}`); await loadAdminUsersData(); triggerNotice(lang === 'ar' ? 'تم حذف الخزنة بنجاح.' : 'Vault deleted successfully.'); } }); }} className={`px-3.5 py-2 border text-xs rounded-xl cursor-pointer flex items-center gap-1.5 font-bold transition-colors ${isDark ? 'bg-red-500/10 hover:bg-red-500/20 border-red-500/30 text-red-500' : 'bg-red-50 hover:bg-red-100 border-red-200 text-red-600'}`}>
+                            <button onClick={() => { askConfirm(t.deleteAccountConfirm, async () => { const { error } = await supabase.rpc('admin_delete_vault_secure', { p_vault_id: String(u.id) }); if (error) triggerNotice(error.message); else { localStorage.removeItem(`passguard_devices_${u.username}`); localStorage.removeItem(`passguard_vault_${u.username}`); localStorage.removeItem(`passguard_meta_${u.username}`); await loadAdminUsersData(); triggerNotice(lang === 'ar' ? 'تم حذف الخزنة نهائياً من الخادم.' : 'Vault permanently deleted from the server.'); } }); }} className={`px-3.5 py-2 border text-xs rounded-xl cursor-pointer flex items-center gap-1.5 font-bold transition-colors ${isDark ? 'bg-red-500/10 hover:bg-red-500/20 border-red-500/30 text-red-500' : 'bg-red-50 hover:bg-red-100 border-red-200 text-red-600'}`}>
                               <Trash2 className="w-3.5 h-3.5" /> {t.deleteAccountBtn}
                             </button>
                           </div>

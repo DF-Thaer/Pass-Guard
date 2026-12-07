@@ -19,7 +19,7 @@ create index if not exists passguard_vault_email_normalized_idx
 create index if not exists passguard_vault_phone_normalized_idx
   on public.vaults (regexp_replace(coalesce(phone, ''), '[^0-9]', '', 'g'));
 
-create or replace function public.passguard_validate_login_phone()
+create or replace function public.passguard_validate_login_aliases()
 returns trigger
 language plpgsql
 security definer
@@ -28,52 +28,75 @@ as $$
 declare
   v_phone_digits text := regexp_replace(coalesce(new.phone, ''), '[^0-9]', '', 'g');
   v_identifier_digits text := regexp_replace(coalesce(new.identifier, ''), '[^0-9]', '', 'g');
-  v_old_phone_digits text := '';
+  v_email_digits text := regexp_replace(coalesce(new.email, ''), '[^0-9]', '', 'g');
+  v_alias_key text;
+  v_new_aliases text[] := array[
+    'text:' || lower(trim(coalesce(new.identifier, ''))),
+    nullif('text:' || lower(trim(coalesce(new.email, ''))), 'text:'),
+    case
+      when new.phone ~ '^([+0-9().-]|[[:space:]])+$'
+        and length(v_phone_digits) between 7 and 15
+      then 'phone:' || v_phone_digits
+    end,
+    case
+      when new.identifier ~ '^([+0-9().-]|[[:space:]])+$'
+        and length(v_identifier_digits) between 7 and 15
+      then 'phone:' || v_identifier_digits
+    end,
+    case
+      when new.email ~ '^([+0-9().-]|[[:space:]])+$'
+        and length(v_email_digits) between 7 and 15
+      then 'phone:' || v_email_digits
+    end
+  ];
 begin
-  if tg_op = 'UPDATE' then
-    v_old_phone_digits := regexp_replace(coalesce(old.phone, ''), '[^0-9]', '', 'g');
-  end if;
-
-  if length(v_phone_digits) between 7 and 15 then
-    if tg_op <> 'UPDATE' or v_phone_digits <> v_old_phone_digits then
-      if exists (
-        select 1 from public.vaults v
-        where v.id <> new.id
-          and regexp_replace(coalesce(v.phone, ''), '[^0-9]', '', 'g') = v_phone_digits
-      ) then
-        raise exception 'phone number is already linked to another vault';
-      end if;
-
-      if exists (
-        select 1 from public.vaults v
-        where v.id <> new.id
-          and v.identifier ~ '^[+0-9(). -]+$'
-          and length(regexp_replace(v.identifier, '[^0-9]', '', 'g')) between 7 and 15
-          and regexp_replace(v.identifier, '[^0-9]', '', 'g') = v_phone_digits
-      ) then
-        raise exception 'phone number conflicts with another vault username';
-      end if;
-    end if;
-  end if;
-
-  if new.identifier ~ '^[+0-9(). -]+$'
-    and length(v_identifier_digits) between 7 and 15
-    and exists (
-      select 1 from public.vaults v
-      where v.id <> new.id
-        and regexp_replace(coalesce(v.phone, ''), '[^0-9]', '', 'g') = v_identifier_digits
+  foreach v_alias_key in array v_new_aliases loop
+    if v_alias_key is not null and exists (
+      select 1
+      from public.vaults v
+      cross join lateral (
+        values
+          ('text:' || lower(trim(coalesce(v.identifier, '')))),
+          (nullif('text:' || lower(trim(coalesce(v.email, ''))), 'text:')),
+          (
+            case
+              when v.phone ~ '^([+0-9().-]|[[:space:]])+$'
+                and length(regexp_replace(coalesce(v.phone, ''), '[^0-9]', '', 'g')) between 7 and 15
+              then 'phone:' || regexp_replace(v.phone, '[^0-9]', '', 'g')
+            end
+          ),
+          (
+            case
+              when v.identifier ~ '^([+0-9().-]|[[:space:]])+$'
+                and length(regexp_replace(v.identifier, '[^0-9]', '', 'g')) between 7 and 15
+              then 'phone:' || regexp_replace(v.identifier, '[^0-9]', '', 'g')
+            end
+          ),
+          (
+            case
+              when v.email ~ '^([+0-9().-]|[[:space:]])+$'
+                and length(regexp_replace(v.email, '[^0-9]', '', 'g')) between 7 and 15
+              then 'phone:' || regexp_replace(v.email, '[^0-9]', '', 'g')
+            end
+          )
+      ) as aliases(alias_key)
+      where v.id is distinct from new.id
+        and aliases.alias_key = v_alias_key
     ) then
-    raise exception 'vault username conflicts with another vault phone number';
-  end if;
+      raise exception 'login identifier is already linked to another vault';
+    end if;
+  end loop;
 
   return new;
 end;
 $$;
 
 drop trigger if exists passguard_validate_login_phone on public.vaults;
-create trigger passguard_validate_login_phone
-  before insert or update of identifier, phone on public.vaults
-  for each row execute function public.passguard_validate_login_phone();
+drop trigger if exists passguard_validate_login_aliases on public.vaults;
+drop function if exists public.passguard_validate_login_phone();
+create trigger passguard_validate_login_aliases
+  before insert or update of identifier, email, phone on public.vaults
+  for each row execute function public.passguard_validate_login_aliases();
 
 alter table public.passguard_reserved_vault_identifiers enable row level security;
 revoke all on public.passguard_reserved_vault_identifiers from anon, authenticated;
@@ -174,31 +197,62 @@ begin
     return null;
   end if;
 
-  v_is_phone_identifier := coalesce(p_identifier, '') ~ '^[+0-9(). -]+$'
+  v_is_phone_identifier := coalesce(p_identifier, '') ~ '^([+0-9().-]|[[:space:]])+$'
     and length(v_phone_identifier) between 7 and 15;
 
-  select count(distinct v.id) into v_match_count
-  from public.vaults v
-  where lower(trim(v.identifier)) = v_identifier
-    or lower(trim(coalesce(v.email, ''))) = v_identifier
-    or (
-      v_is_phone_identifier
-      and regexp_replace(coalesce(v.phone, ''), '[^0-9]', '', 'g') = v_phone_identifier
-    );
+  if position('@' in v_identifier) > 0 then
+    select count(*) into v_match_count
+    from public.vaults v
+    where lower(trim(coalesce(v.email, ''))) = v_identifier;
 
-  if v_match_count <> 1 then
-    return null;
+    if v_match_count > 1 then
+      return null;
+    elsif v_match_count = 1 then
+      select * into v_vault from public.vaults v
+      where lower(trim(coalesce(v.email, ''))) = v_identifier
+      for update;
+    else
+      select count(*) into v_match_count
+      from public.vaults v
+      where lower(trim(v.identifier)) = v_identifier;
+      if v_match_count <> 1 then return null; end if;
+      select * into v_vault from public.vaults v
+      where lower(trim(v.identifier)) = v_identifier
+      for update;
+    end if;
+  elsif v_is_phone_identifier then
+    select count(*) into v_match_count
+    from public.vaults v
+    where regexp_replace(coalesce(v.phone, ''), '[^0-9]', '', 'g') = v_phone_identifier;
+
+    if v_match_count > 1 then
+      return null;
+    elsif v_match_count = 1 then
+      select * into v_vault from public.vaults v
+      where regexp_replace(coalesce(v.phone, ''), '[^0-9]', '', 'g') = v_phone_identifier
+      for update;
+    else
+      select count(*) into v_match_count
+      from public.vaults v
+      where v.identifier ~ '^([+0-9().-]|[[:space:]])+$'
+        and length(regexp_replace(v.identifier, '[^0-9]', '', 'g')) between 7 and 15
+        and regexp_replace(v.identifier, '[^0-9]', '', 'g') = v_phone_identifier;
+      if v_match_count <> 1 then return null; end if;
+      select * into v_vault from public.vaults v
+      where v.identifier ~ '^([+0-9().-]|[[:space:]])+$'
+        and length(regexp_replace(v.identifier, '[^0-9]', '', 'g')) between 7 and 15
+        and regexp_replace(v.identifier, '[^0-9]', '', 'g') = v_phone_identifier
+      for update;
+    end if;
+  else
+    select count(*) into v_match_count
+    from public.vaults v
+    where lower(trim(v.identifier)) = v_identifier;
+    if v_match_count <> 1 then return null; end if;
+    select * into v_vault from public.vaults v
+    where lower(trim(v.identifier)) = v_identifier
+    for update;
   end if;
-
-  select * into v_vault
-  from public.vaults v
-  where lower(trim(v.identifier)) = v_identifier
-    or lower(trim(coalesce(v.email, ''))) = v_identifier
-    or (
-      v_is_phone_identifier
-      and regexp_replace(coalesce(v.phone, ''), '[^0-9]', '', 'g') = v_phone_identifier
-    )
-  for update;
 
   if not found or v_vault.master_password_hash is null
     or v_vault.master_password_hash <> crypt(p_master_password, v_vault.master_password_hash) then
@@ -249,32 +303,67 @@ declare
   v_phone_identifier text := regexp_replace(coalesce(p_identifier, ''), '[^0-9]', '', 'g');
   v_is_phone_identifier boolean;
   v_match_count integer;
+  v_vault_id uuid;
 begin
-  v_is_phone_identifier := coalesce(p_identifier, '') ~ '^[+0-9(). -]+$'
+  v_is_phone_identifier := coalesce(p_identifier, '') ~ '^([+0-9().-]|[[:space:]])+$'
     and length(v_phone_identifier) between 7 and 15;
 
-  select count(distinct v.id) into v_match_count
-  from public.vaults v
-  where lower(trim(v.identifier)) = v_identifier
-    or lower(trim(coalesce(v.email, ''))) = v_identifier
-    or (
-      v_is_phone_identifier
-      and regexp_replace(coalesce(v.phone, ''), '[^0-9]', '', 'g') = v_phone_identifier
-    );
+  if position('@' in v_identifier) > 0 then
+    select count(*) into v_match_count
+    from public.vaults v
+    where lower(trim(coalesce(v.email, ''))) = v_identifier;
 
-  if v_match_count <> 1 then
-    return;
+    if v_match_count > 1 then return; end if;
+    if v_match_count = 1 then
+      select v.id into v_vault_id
+      from public.vaults v
+      where lower(trim(coalesce(v.email, ''))) = v_identifier;
+    else
+      select count(*) into v_match_count
+      from public.vaults v
+      where lower(trim(v.identifier)) = v_identifier;
+      if v_match_count <> 1 then return; end if;
+      select v.id into v_vault_id
+      from public.vaults v
+      where lower(trim(v.identifier)) = v_identifier;
+    end if;
+  elsif v_is_phone_identifier then
+    select count(*) into v_match_count
+    from public.vaults v
+    where regexp_replace(coalesce(v.phone, ''), '[^0-9]', '', 'g') = v_phone_identifier;
+
+    if v_match_count > 1 then return; end if;
+    if v_match_count = 1 then
+      select v.id into v_vault_id
+      from public.vaults v
+      where regexp_replace(coalesce(v.phone, ''), '[^0-9]', '', 'g') = v_phone_identifier;
+    else
+      select count(*) into v_match_count
+      from public.vaults v
+      where v.identifier ~ '^([+0-9().-]|[[:space:]])+$'
+        and length(regexp_replace(v.identifier, '[^0-9]', '', 'g')) between 7 and 15
+        and regexp_replace(v.identifier, '[^0-9]', '', 'g') = v_phone_identifier;
+      if v_match_count <> 1 then return; end if;
+      select v.id into v_vault_id
+      from public.vaults v
+      where v.identifier ~ '^([+0-9().-]|[[:space:]])+$'
+        and length(regexp_replace(v.identifier, '[^0-9]', '', 'g')) between 7 and 15
+        and regexp_replace(v.identifier, '[^0-9]', '', 'g') = v_phone_identifier;
+    end if;
+  else
+    select count(*) into v_match_count
+    from public.vaults v
+    where lower(trim(v.identifier)) = v_identifier;
+    if v_match_count <> 1 then return; end if;
+    select v.id into v_vault_id
+    from public.vaults v
+    where lower(trim(v.identifier)) = v_identifier;
   end if;
 
   return query
   select v.id, v.identifier
   from public.vaults v
-  where lower(trim(v.identifier)) = v_identifier
-    or lower(trim(coalesce(v.email, ''))) = v_identifier
-    or (
-      v_is_phone_identifier
-      and regexp_replace(coalesce(v.phone, ''), '[^0-9]', '', 'g') = v_phone_identifier
-    );
+  where v.id = v_vault_id;
 end;
 $$;
 
@@ -483,6 +572,24 @@ begin
 end;
 $$;
 
+create or replace function public.admin_delete_vault_secure(p_vault_id uuid)
+returns boolean
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if not exists (select 1 from public.passguard_admins where user_id = auth.uid()) then
+    raise exception 'admin access required';
+  end if;
+
+  delete from public.vaults
+  where id = p_vault_id;
+
+  return found;
+end;
+$$;
+
 create table if not exists public.passguard_announcements (
   id uuid primary key default gen_random_uuid(),
   title text not null check (length(trim(title)) between 1 and 120),
@@ -578,9 +685,11 @@ revoke all on function public.register_vault_secure(text, text, text, text, json
 revoke all on function public.open_vault_session_secure(text, text, text, text, text, text, text, text, text, text) from public;
 revoke all on function public.update_vault_profile_secure(uuid, text, text, text, text, text, text, jsonb) from public;
 revoke all on function public.admin_update_vault_secure(uuid, text, text, text, text, boolean, boolean, jsonb) from public;
+revoke all on function public.admin_delete_vault_secure(uuid) from public;
 grant execute on function public.register_vault_secure(text, text, text, text, jsonb) to anon, authenticated;
 grant execute on function public.open_vault_session_secure(text, text, text, text, text, text, text, text, text, text) to anon, authenticated;
 grant execute on function public.update_vault_profile_secure(uuid, text, text, text, text, text, text, jsonb) to anon, authenticated;
 grant execute on function public.admin_update_vault_secure(uuid, text, text, text, text, boolean, boolean, jsonb) to authenticated;
+grant execute on function public.admin_delete_vault_secure(uuid) to authenticated;
 
 notify pgrst, 'reload schema';
